@@ -20,3 +20,135 @@
 	处理同一个api的多线程工作
 	
 	
+
+
+=========================
+[2026/5/21 23:15]
+	那么前端js需要以下的结构
+	实现，是实现特定网页抓去html原文
+	这里需要一个支持大模型厂家的白名单
+	抓取html原文之后需要有一个可以处理html原文->dom树结构的一个函数
+	html_to_dom()
+		这里需要对html原文进行标签摘除并排序
+	#如果有现有的脚本直接调用好了，不要自己造轮子
+	websocket模块
+		用途：浏览器插件(js) <-> 本地服务端(python) 的实时双向控制与回传通道
+		连接：
+			ws://127.0.0.1:{ws_port}/ws
+			仅监听本机回环地址
+		鉴权：
+			插件首次连接发送 hello + auth_token
+			服务端校验后返回 auth_ok / auth_fail
+		统一消息信封(envelope)：
+			{
+				"type": "",
+				"request_id": "",
+				"chat_id": "",
+				"user_id": "",
+				"ts": 0,
+				"payload": {}
+			}
+			说明：
+				type：消息类型枚举
+				request_id：每条消息唯一，用于 ack/错误/并发对应
+				chat_id：会话路由键（多会话/多标签页并发必需）
+				user_id：可选，客户端模式才需要
+		ack 机制：
+			任何“指令类”消息必须回 ack
+			ack 消息：
+				{
+					"type": "ack",
+					"request_id": "",
+					"ts": 0,
+					"payload": {"ok": true, "error": {"code": "", "message": ""}}
+				}
+		心跳：
+			建议使用 websocket ping/pong
+			业务层也可用 health（可选）
+				{"type":"health","request_id":"","ts":0,"payload":{"alive":1}}
+		消息类型(type)与payload 约定：
+			hello（前->后）
+				{"plugin_version":"","page_url":"","provider":"","tab_id":""}
+			auth_ok/auth_fail（后->前）
+				{"reason":""}
+			model_context（前->后）
+				{"provider":"","model":"","page_url":"","chat_id":""}
+			new_chat（前->后 或 后->前）
+				{"provider":"","model":"","chat_id":"","user_id":""}
+			dom_snapshot（前->后）
+				用于定位输入/输出区域与持久化选择器
+				{"scope":"","dom":"","html":"","dom_hash":"","page_url":""}
+				建议：dom/html 过大时分片发送或只发 scope 区域
+			where_input（后->前）
+				{"strategy":{"kind":"css|xpath|aria|text_anchor","value":"","confidence":0.0},"fallback":[]}
+			where_output（后->前）
+				{"strategy":{"kind":"css|xpath|aria|text_anchor","value":"","confidence":0.0},"fallback":[]}
+			user_input（后->前）
+				服务端要求插件把内容输入到网页并发送
+				{"message_id":"","text":"","submit":true}
+			system（后->前）
+				插件侧用于展示/渲染的系统信息（可选）
+				{"text":"","level":"info|warn|error"}
+			model_output（前->后）
+				插件抓取网页端模型输出并流式上报
+				{"message_id":"","delta":"","done":false,"full_text":"","turn_id":""}
+				规则：delta 为增量片段；done=true 表示本轮结束；full_text 可选用于纠错/对齐
+			error（双向）
+				{"code":"","message":"","detail":{}}
+		方向约定：
+			前->后：hello、model_context、dom_snapshot、model_output、error、health
+			后->前：auth_ok/auth_fail、new_chat、where_input、where_output、user_input、system、ack、error、health
+		关于处理：
+			dom_snapshot 交予 python 后端用于定位输入/输出区域并持久化选择器（本地 json）
+			user_input 一般由 python 的伪 openai 接口接入后生成并下发给插件执行
+			model_output 由插件抓取网页输出并流式上报，python 侧再映射回 openai 流式/非流式响应
+			where_input/where_output 由后端推断后下发，插件侧执行定位与校验并回 ack 或 error
+	工作模式
+		api模式
+			不使用记忆库，简洁模拟openai各类接口并做路由转接
+		客户端模式
+			需要一个额外的前端渲染，需要实现记忆库，各种工作流，skill，mcp插槽等
+	最小环路
+		启动插件
+			|
+		启动后端
+			|
+		识别到白名单网址
+			|
+		建立websocket连接，发送校验包，建立chat_id/tab_id/provider绑定，发送dom树等待初始化定位完成
+			|
+		接受定位包，开启js侧渲染输入框（本地对话框）
+			|
+		用户在js侧输入框输入
+			|
+		后端拼装输入（可选：规则/提示词/工具清单注入）
+			|
+		下发user_input给插件，插件填入网页输入框并发送
+			|
+		插件抓取网页端大模型输出并流式上报model_output
+			|
+		后端识别是否触发工具调用
+			|
+		若触发：执行本地工具/mcp，得到tool_result
+			|
+		将tool_result下发给插件注入网页对话，驱动大模型继续推理
+			|
+		直到done：返回最终输出（或进入轮询/自动化工作）
+	后端
+		.env
+			dom解析模块所需的大模型api配置
+		dom解析
+		mcp or utcp工具调用链
+		自动化工作链
+		#openai伪造  最小环路实现不是必须
+		工具模块
+			向websocket模块传递工具列表
+			处理websocket模块传递的工具调用请求
+		自动化工作链
+			负责处理并接管工作流，让工作自动化
+		dom解析
+			llm模块
+				#从大模型中提取特定json格式并作为当前model输入输出框定位
+			websocket接收
+				从websocket.py中接收到dom消息，并发送给llm模块进行分析，等待大模型返回
+		
